@@ -18,6 +18,10 @@ from typing import Optional, Tuple
 try:
     import pyautogui  # type: ignore
     pyautogui.FAILSAFE = False
+    # pyautogui sleeps for PAUSE seconds (default 0.1!) after EVERY call,
+    # capping the control loop at ~10 Hz and making the cursor feel
+    # choppy. Smoothing is handled upstream, so disable the implicit sleep.
+    pyautogui.PAUSE = 0.0
     _HAVE_PYAUTOGUI = True
 except Exception:  # pragma: no cover - exercised only when pyautogui is missing
     pyautogui = None  # type: ignore
@@ -54,10 +58,10 @@ class MouseController:
         sy = self._map(y, 0, self.frame_h, 0, self.screen_h, self.FRAME_INSET)
         if _HAVE_PYAUTOGUI:
             try:
-                # Small duration smooths out micro-jitter without
-                # making the cursor feel laggy (~12 ms is below human
-                # reaction time but enough to absorb single-frame noise).
-                pyautogui.moveTo(sx, sy, duration=0.012)
+                # duration=0: any nonzero duration makes pyautogui sleep
+                # inside the call, blocking the camera loop. Smoothing is
+                # handled by the One Euro filter in the gesture detector.
+                pyautogui.moveTo(sx, sy, duration=0)
             except Exception as e:
                 log.debug("moveTo failed: %s", e)
 

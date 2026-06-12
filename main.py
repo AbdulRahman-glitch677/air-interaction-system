@@ -214,12 +214,21 @@ _drift_active_dir: Optional[str] = None
 # the hand, repeated). This flag latches on the first drift frame and
 # is cleared when the user moves the wrist out of the hold pose.
 _drift_engaged: bool = False
+# Previous frame's FSM state — used to edge-detect leaving DRAGGING so the
+# held mouse button is reliably released (the old in-branch check could
+# never fire because result.state mirrors detector._state).
+_prev_state: Optional[GestureState] = None
 
 
 def _dispatch_actions(mouse, result: GestureResult, landmarks, detector: GestureDetector) -> None:
     global _drift_residual_x, _drift_residual_y, _drift_last_t
-    global _drift_active_dir, _drift_engaged
+    global _drift_active_dir, _drift_engaged, _prev_state
     state = result.state
+
+    # Release a held drag the moment we leave the DRAGGING state.
+    if _prev_state == GestureState.DRAGGING and state != GestureState.DRAGGING:
+        mouse.end_drag()
+    _prev_state = state
 
     if state == GestureState.CURSOR_ACTIVE and result.cursor_xy is not None:
         # ---- Hold-to-drift auto-cursor ------------------------------
@@ -286,13 +295,10 @@ def _dispatch_actions(mouse, result: GestureResult, landmarks, detector: Gesture
         if result.drag_xy is not None:
             mouse.begin_drag()
             mouse.update_drag(*result.drag_xy)
-        # Drag release is triggered by exiting DRAGGING state. We detect
-        # that in the next iteration: if the active state is no longer
-        # DRAGGING, the mouse controller will release on the next cursor
-        # action. We also explicitly call end_drag when we leave the state
-        # by tracking the previous state on the detector.
-        if detector._state != GestureState.DRAGGING:
-            mouse.end_drag()
+        # Drag release is handled by the _prev_state edge detector at the
+        # top of this function. The previous in-branch check compared
+        # detector._state against the same value as `state`, so it could
+        # never be true and the mouse button was never released.
 
     if state == GestureState.ZOOMING:
         if abs(result.zoom_delta) > 0.0:
@@ -360,3 +366,4 @@ def _draw_hud(frame, result: GestureResult, latency_ms: float, detector: Gesture
 
 if __name__ == "__main__":
     raise SystemExit(main())
+ 

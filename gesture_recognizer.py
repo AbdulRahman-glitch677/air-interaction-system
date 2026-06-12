@@ -129,6 +129,56 @@ def _thumb_extended(landmarks) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# One Euro filter — adaptive cursor smoothing (Casiez et al., CHI 2012)
+# ---------------------------------------------------------------------------
+class _OneEuroFilter:
+    """
+    Adaptive low-pass filter: at low speeds the cutoff is low (strong
+    smoothing, no jitter); at high speeds the cutoff rises (light
+    smoothing, no perceptible lag). Far better feel for cursor control
+    than a fixed-window moving average.
+    """
+
+    def __init__(self, min_cutoff: float = 1.0, beta: float = 0.007,
+                 d_cutoff: float = 1.0) -> None:
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self._x_prev: Optional[float] = None
+        self._dx_prev: float = 0.0
+        self._t_prev: Optional[float] = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self) -> None:
+        self._x_prev = None
+        self._dx_prev = 0.0
+        self._t_prev = None
+
+    def __call__(self, x: float, t: float) -> float:
+        if self._x_prev is None or self._t_prev is None:
+            self._x_prev = x
+            self._t_prev = t
+            return x
+        dt = max(1e-3, t - self._t_prev)
+        self._t_prev = t
+        # Velocity estimate, itself low-passed
+        dx = (x - self._x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
+        # Cutoff scales with speed
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = a * x + (1.0 - a) * self._x_prev
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        return x_hat
+
+
+# ---------------------------------------------------------------------------
 # GestureDetector
 # ---------------------------------------------------------------------------
 class GestureDetector:
@@ -156,9 +206,14 @@ class GestureDetector:
     CURSOR_PREDICT_LEAD = 0.18           # fraction of velocity to add
     CURSOR_PREDICT_MAX_PX = 60.0         # never predict more than this
 
-    # Swipe detection
-    SWIPE_MIN_VEL_PX = 100.0  # per-frame displacement
+    # Swipe detection. Palm must travel faster than this (px/sec).
+    # The old logic compared (vel/30) against 100 "per-frame" pixels,
+    # which required ~3000 px/sec hand speed — swipes never fired.
+    SWIPE_MIN_VEL_PX_S = 600.0
     SWIPE_HISTORY_FRAMES = 6
+    # Fire at most one swipe per this window, so a single fast motion
+    # doesn't spam Alt+Left/Right on every frame.
+    SWIPE_DEBOUNCE_MS = 700.0
 
     # Zoom stability requirement (std-dev of palm center across N frames, px)
     ZOOM_STABILITY_PX = 15.0
@@ -207,9 +262,21 @@ class GestureDetector:
         # Drag bookkeeping
         self._drag_history: deque[Point] = deque(maxlen=self.SMOOTH_WINDOW)
 
-        # Pause debounce
+        # Pause debounce + edge trigger: the palm must leave the open
+        # pose before another pause can fire, so holding the palm open
+        # no longer spams play/pause every debounce period.
         self._last_pause_at: float = 0.0
         self._PAUSE_DEBOUNCE_MS = 800
+        self._palm_open_active: bool = False
+
+        # Swipe debounce bookkeeping
+        self._last_swipe_at: float = 0.0
+
+        # One Euro filters for the cursor: adaptive smoothing that is
+        # heavy at low speed (kills jitter) and light at high speed
+        # (no perceptible lag).
+        self._cursor_filter_x = _OneEuroFilter()
+        self._cursor_filter_y = _OneEuroFilter()
 
         # ---- Hold-to-drift state ----
         # When the index finger is held pointing in a single direction,
@@ -252,6 +319,10 @@ class GestureDetector:
         self._drift_speed_xy = (0.0, 0.0)
         self._pointing_vec = None
         self.drift_hold_progress = 0.0
+        # Palm-open edge trigger + cursor smoothing
+        self._palm_open_active = False
+        self._cursor_filter_x.reset()
+        self._cursor_filter_y.reset()
 
     def process(self, landmarks) -> GestureResult:
         """
@@ -393,9 +464,9 @@ class GestureDetector:
         mid_mcp = _to_xy(landmarks[LM.MIDDLE_MCP])
         hand_size = max(1.0, _dist(wrist, mid_mcp) * 2.5)
         spread_ratio = total / hand_size
-        if spread_ratio > 1.6:
+        if spread_ratio > 1.3:
             return 1.0
-        if spread_ratio > 1.2:
+        if spread_ratio > 1.0:
             return 0.7
         return 0.0
 
@@ -423,10 +494,8 @@ class GestureDetector:
         if tn == t0:
             return 0.0
         vel = (xn - x0) / max(1e-3, (tn - t0))  # px/sec
-        # Per-frame equivalent for the threshold logic in spec
-        per_frame = vel / 30.0
-        if abs(per_frame) >= self.SWIPE_MIN_VEL_PX:
-            return min(1.0, abs(per_frame) / (self.SWIPE_MIN_VEL_PX * 2))
+        if abs(vel) >= self.SWIPE_MIN_VEL_PX_S:
+            return min(1.0, abs(vel) / (self.SWIPE_MIN_VEL_PX_S * 2))
         return 0.0
 
     # ------------------------------------------------------------------
@@ -448,10 +517,11 @@ class GestureDetector:
 
     def _enter_state(self, new_state: GestureState, now_ms: float) -> None:
         # Exit handlers
-        if self._state == GestureState.DRAGGING and new_state != GestureState.DRAGGING:
-            # releasing a drag — main loop's mouse controller will pick this up
-            # via result.drag_active becoming False on the next frame
-            pass
+        if self._state == GestureState.CURSOR_ACTIVE and new_state != GestureState.CURSOR_ACTIVE:
+            # Restart cursor smoothing next time so the filter doesn't
+            # lerp from a stale position.
+            self._cursor_filter_x.reset()
+            self._cursor_filter_y.reset()
         self._state = new_state
         self._state_entered_at = now_ms
 
@@ -475,7 +545,13 @@ class GestureDetector:
 
         if self._state == GestureState.CURSOR_ACTIVE:
             self._cursor_history.append(palm)
-            result.cursor_xy = self._smoothed_cursor()
+            # One Euro filter: adaptive smoothing that suppresses jitter
+            # when the hand is still but stays responsive on fast moves.
+            t_s = now_ms / 1000.0
+            result.cursor_xy = (
+                self._cursor_filter_x(palm[0], t_s),
+                self._cursor_filter_y(palm[1], t_s),
+            )
             # Hold-to-drift: if the index finger is held pointing in one
             # direction for HOLD_DRIFT_TRIGGER_MS, start emitting a
             # continuous drift vector on top of the natural cursor.
@@ -507,21 +583,28 @@ class GestureDetector:
                 result.zoom_delta = 0.0
 
         elif self._state == GestureState.SWIPING:
-            if len(self._swipe_history) >= 2:
+            if (len(self._swipe_history) >= 2
+                    and (now_ms - self._last_swipe_at) >= self.SWIPE_DEBOUNCE_MS):
                 x0, _, _ = self._swipe_history[0]
                 xn, _, _ = self._swipe_history[-1]
                 result.swipe_direction = "right" if (xn - x0) > 0 else "left"
-                # Drop the oldest sample so a sustained fast motion fires
-                # only once per crossing; the next swipe requires a fresh
-                # history buildup.
-                if len(self._swipe_history) > 1:
-                    self._swipe_history.popleft()
+                # Fire exactly once per physical swipe: debounce + clear
+                # the history so the next swipe needs a fresh build-up
+                # (the old popleft re-fired Alt+Left/Right every frame).
+                self._last_swipe_at = now_ms
+                self._swipe_history.clear()
 
-        # PALM_OPEN: edge-triggered pause (not part of FSM occupation)
+        # PALM_OPEN: edge-triggered pause (not part of FSM occupation).
+        # The palm must LEAVE the open pose before it can fire again, so
+        # holding the hand open doesn't spam play/pause.
         if best_type == GestureType.PALM_OPEN and best_conf >= 0.7:
-            if (now_ms - self._last_pause_at) >= self._PAUSE_DEBOUNCE_MS:
+            if (not self._palm_open_active
+                    and (now_ms - self._last_pause_at) >= self._PAUSE_DEBOUNCE_MS):
                 result.pause_triggered = True
                 self._last_pause_at = now_ms
+            self._palm_open_active = True
+        else:
+            self._palm_open_active = False
 
     # ------------------------------------------------------------------
     # Hold-to-drift ("index points off-screen")
