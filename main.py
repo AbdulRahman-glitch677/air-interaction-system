@@ -109,8 +109,9 @@ def main() -> int:
     mouse = MouseController(frame_size=(actual_w, actual_h))
     if args.no_mouse:
         # Replace the controller with a no-op shim by monkey-patching
-        for fn in ("move_cursor", "move_relative", "click", "begin_drag", "end_drag",
-                   "update_drag", "zoom", "swipe", "toggle_pause", "shutdown"):
+        for fn in ("move_cursor", "click", "right_click", "double_click",
+                   "begin_drag", "end_drag", "update_drag", "swipe",
+                   "scroll", "shutdown"):
             setattr(mouse, fn, lambda *a, **k: None)
 
     # ---- State ----------------------------------------------------------
@@ -199,30 +200,11 @@ def main() -> int:
 # ---------------------------------------------------------------------------
 # Action dispatcher — keeps side effects out of the detector
 # ---------------------------------------------------------------------------
-# Module-level state for the hold-to-drift auto-cursor. The drift vector
-# emitted by the detector is in pixels-per-second, so we accumulate the
-# per-frame delta and push it to the mouse controller incrementally.
-_drift_residual_x: float = 0.0
-_drift_residual_y: float = 0.0
-_drift_last_t: Optional[float] = None
-_drift_active_dir: Optional[str] = None
-# Once drift has engaged we MUST stop calling move_cursor(), otherwise
-# the absolute cursor mapping (hand position → cursor position) snaps
-# the cursor back to the hand every frame and fights the relative drift
-# — which is what made it look like the cursor was "moving up and down
-# by an inch" (the drift in +x followed by the absolute move back to
-# the hand, repeated). This flag latches on the first drift frame and
-# is cleared when the user moves the wrist out of the hold pose.
-_drift_engaged: bool = False
-# Previous frame's FSM state — used to edge-detect leaving DRAGGING so the
-# held mouse button is reliably released (the old in-branch check could
-# never fire because result.state mirrors detector._state).
 _prev_state: Optional[GestureState] = None
 
 
 def _dispatch_actions(mouse, result: GestureResult, landmarks, detector: GestureDetector) -> None:
-    global _drift_residual_x, _drift_residual_y, _drift_last_t
-    global _drift_active_dir, _drift_engaged, _prev_state
+    global _prev_state
     state = result.state
 
     # Release a held drag the moment we leave the DRAGGING state.
@@ -231,65 +213,15 @@ def _dispatch_actions(mouse, result: GestureResult, landmarks, detector: Gesture
     _prev_state = state
 
     if state == GestureState.CURSOR_ACTIVE and result.cursor_xy is not None:
-        # ---- Hold-to-drift auto-cursor ------------------------------
-        # The detector returns a (dx_per_s, dy_per_s) drift vector when
-        # the user has held the index finger in one direction. We
-        # integrate it over the elapsed time and add the per-frame
-        # delta to the OS cursor.
-        now = time.time()
-        if _drift_last_t is None:
-            _drift_last_t = now
-        dt = max(0.0, min(0.1, now - _drift_last_t))  # clamp dt for stability
-        _drift_last_t = now
+        mouse.move_cursor(*result.cursor_xy)
 
-        if result.drift_xy is not None and result.drift_direction is not None:
-            dx_per_s, dy_per_s = result.drift_xy
-            # Integrate the drift
-            _drift_residual_x += dx_per_s * dt
-            _drift_residual_y += dy_per_s * dt
-            _drift_active_dir = result.drift_direction
-
-            # Apply whole pixels, keep the fractional remainder for next frame
-            step_x = int(_drift_residual_x)
-            step_y = int(_drift_residual_y)
-            if step_x or step_y:
-                mouse.move_relative(step_x, step_y)
-                _drift_residual_x -= step_x
-                _drift_residual_y -= step_y
-
-            # LATCH: once drift has fired, do NOT call the absolute
-            # move_cursor this frame. Otherwise the next frame's hand
-            # position would snap the cursor back to the wrist, and
-            # the user would see "drift forward, snap back" repeated
-            # at ~30 Hz (the "moving an inch up and down very fast"
-            # symptom). The absolute cursor mapping stays suspended
-            # until the user actually moves the wrist out of the hold
-            # pose (handled by the detector setting drift_xy to None).
-            _drift_engaged = True
-        else:
-            # No drift this frame — clear accumulator and release the
-            # latch so absolute cursor mapping resumes next frame.
-            _drift_residual_x = 0.0
-            _drift_residual_y = 0.0
-            _drift_active_dir = None
-            _drift_engaged = False
-
-        # Absolute cursor mapping — but only when drift hasn't taken
-        # over the cursor.
-        if not _drift_engaged:
-            mouse.move_cursor(*result.cursor_xy)
-    else:
-        # Not in CURSOR_ACTIVE — clear drift bookkeeping so a return
-        # to the state starts from zero.
-        _drift_residual_x = 0.0
-        _drift_residual_y = 0.0
-        _drift_active_dir = None
-        _drift_engaged = False
-        _drift_last_t = None
-
-    if state == GestureState.PINCHING:
+    if state == GestureState.CLICKING:
         if result.click_triggered:
             mouse.click()
+        if result.right_click_triggered:
+            mouse.right_click()
+        if result.double_click_triggered:
+            mouse.double_click()
 
     if state == GestureState.DRAGGING:
         if result.drag_xy is not None:
@@ -300,15 +232,11 @@ def _dispatch_actions(mouse, result: GestureResult, landmarks, detector: Gesture
         # detector._state against the same value as `state`, so it could
         # never be true and the mouse button was never released.
 
-    if state == GestureState.ZOOMING:
-        if abs(result.zoom_delta) > 0.0:
-            mouse.zoom(result.zoom_delta)
+    if state == GestureState.SCROLLING and result.scroll_direction:
+        mouse.scroll(result.scroll_direction)
 
-    if state == GestureState.SWIPING and result.swipe_direction:
+    if state == GestureState.NAVIGATING and result.swipe_direction:
         mouse.swipe(result.swipe_direction)
-
-    if result.pause_triggered:
-        mouse.toggle_pause()
 
 
 # ---------------------------------------------------------------------------
@@ -317,39 +245,18 @@ def _dispatch_actions(mouse, result: GestureResult, landmarks, detector: Gesture
 def _draw_hud(frame, result: GestureResult, latency_ms: float, detector: GestureDetector) -> None:
     h, w = frame.shape[:2]
 
-    # Top-left status panel (taller to fit the hold-to-drift bar)
-    draw_panel(frame, 8, 8, 280, 132)
+    # Top-left status panel
+    draw_panel(frame, 8, 8, 280, 100)
     put_text(frame, f"State   : {result.state.value}", 18, 30, scale=0.55)
     put_text(frame, f"Gesture : {result.gesture.value}", 18, 52, scale=0.55)
     put_text(frame, f"Confid. : {result.confidence:.2f}", 18, 72, scale=0.55)
     put_text(frame, f"Latency : {latency_ms:5.1f} ms", 18, 92, scale=0.55)
 
-    # Hold-to-drift progress bar + active direction arrow.
-    # Shown whenever the user is holding a finger direction.
-    progress = detector.drift_hold_progress
-    drift_dir = result.drift_direction
-    if progress > 0.0 or drift_dir is not None:
-        bar_x, bar_y, bar_w, bar_h = 18, 108, 250, 10
-        # Background
-        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h),
-                      (80, 80, 80), -1)
-        # Filled portion
-        fill_w = int(bar_w * min(1.0, progress))
-        color = (0, 200, 0) if drift_dir else (0, 165, 255)  # green = drifting
-        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h),
-                      color, -1)
-        if drift_dir:
-            label = f"DRIFT {drift_dir.upper()}"
-        else:
-            label = f"HOLD {(progress * 100):.0f}%"
-        put_text(frame, label, bar_x, bar_y + bar_h + 14,
-                 color=color, scale=0.5)
-
     # Help panel bottom-left
     draw_panel(frame, 8, h - 70, 320, 62)
-    put_text(frame, "q/ESC: quit   d: log toggle   r: reset",
+    put_text(frame, "Index+Mid = Cursor   Mid down = Left Click",
              18, h - 48, color=COLOR_WARN, scale=0.5)
-    put_text(frame, "Pinch = Click   Index = Cursor   Fist = Drag",
+    put_text(frame, "Idx down = Right Click   Touch = Double Click   Thumb = Scroll",
              18, h - 28, color=COLOR_WARN, scale=0.5)
 
     # Gesture banner (big, only when a real gesture is active)

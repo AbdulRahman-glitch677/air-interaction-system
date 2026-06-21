@@ -87,6 +87,27 @@ class MouseController:
             except Exception as e:
                 log.debug("click failed: %s", e)
 
+    def right_click(self) -> None:
+        if _HAVE_PYAUTOGUI:
+            try:
+                pyautogui.click(button="right")
+            except Exception as e:
+                log.debug("right_click failed: %s", e)
+
+    def double_click(self) -> None:
+        if _HAVE_PYAUTOGUI:
+            try:
+                pyautogui.doubleClick()
+            except Exception as e:
+                log.debug("double_click failed: %s", e)
+
+    def scroll(self, direction: str) -> None:
+        if _HAVE_PYAUTOGUI:
+            try:
+                pyautogui.scroll(3 if direction == "up" else -3)
+            except Exception as e:
+                log.debug("scroll failed: %s", e)
+
     # ------------------------------------------------------------------
     def begin_drag(self) -> None:
         if not self._is_dragging and _HAVE_PYAUTOGUI:
